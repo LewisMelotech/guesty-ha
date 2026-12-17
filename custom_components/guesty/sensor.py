@@ -19,7 +19,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
-from .coordinator import GuestyDataUpdateCoordinator, GuestyTasksCoordinator
+from .coordinator import GuestyDataUpdateCoordinator, GuestyTasksCoordinator, task_date
 from .custom_fields import field_label, field_slug
 from .entity import GuestyDeviceEntity
 
@@ -546,8 +546,8 @@ class GuestyOpenTasksSensor(
                     "title": (t.get("taskTitle") or {}).get("children"),
                     "status": (t.get("status") or {}).get("status"),
                     "assignee": (t.get("assignee") or {}).get("assigneeFullName"),
-                    "can_start_after": (t.get("canStartAfter") or {}).get("date"),
-                    "must_finish_before": (t.get("mustFinishBefore") or {}).get("date"),
+                    "can_start_after": task_date(t.get("canStartAfter")),
+                    "must_finish_before": task_date(t.get("mustFinishBefore")),
                 }
                 for t in self._tasks
             ]

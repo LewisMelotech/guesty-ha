@@ -302,7 +302,7 @@ class GuestyTasksCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         except GuestyApiError as err:
             raise UpdateFailed(f"Error fetching Guesty tasks: {err}") from err
 
-        tasks.sort(key=lambda t: t.get("createdAt") or "", reverse=True)
+        tasks.sort(key=_created_at_sort_key, reverse=True)
         if len(tasks) > TASK_MAX_COUNT:
             _LOGGER.warning(
                 "Guesty account has more than %d open tasks; keeping only "
@@ -332,11 +332,44 @@ class GuestyTasksCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         return result
 
 
+def task_date(value: Any) -> str | None:
+    """Return a Guesty task date field as an ISO string, or None.
+
+    The tasks-open-api returns task dates as objects like
+    `{"date": "2026-12-17T10:00:00.000Z"}` (canStartAfter, mustFinishBefore
+    and now createdAt too, which broke the newest-first sort with "'<' not
+    supported between instances of 'dict' and 'dict'"), while task webhooks
+    send the same fields as plain strings. Accept either shape so a change
+    on Guesty's side can't break setup again.
+    """
+    if isinstance(value, dict):
+        value = value.get("date") or value.get("$date")
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def _parse_task_date(value: Any) -> datetime | None:
+    """Parse a task date field (string or object) to an aware datetime."""
+    raw = task_date(value)
+    if raw is None:
+        return None
+    parsed = dt_util.parse_datetime(raw)
+    if parsed is not None and parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt_util.UTC)
+    return parsed
+
+
+_OLDEST = datetime.min.replace(tzinfo=dt_util.UTC)
+
+
+def _created_at_sort_key(task: dict[str, Any]) -> datetime:
+    """Sort key for newest-first ordering; tasks without a date go last."""
+    return _parse_task_date(task.get("createdAt")) or _OLDEST
+
+
 def _is_due_today(task: dict[str, Any], today: Any) -> bool:
-    due = (task.get("mustFinishBefore") or {}).get("date")
-    if not due:
-        return False
-    parsed = dt_util.parse_datetime(due)
+    parsed = _parse_task_date(task.get("mustFinishBefore"))
     if parsed is None:
         return False
     return dt_util.as_local(parsed).date() == today

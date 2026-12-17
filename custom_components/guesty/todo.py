@@ -19,7 +19,7 @@ from homeassistant.util import dt as dt_util
 
 from .api import GuestyApiClient, GuestyApiError
 from .const import DOMAIN
-from .coordinator import GuestyTasksCoordinator
+from .coordinator import GuestyTasksCoordinator, task_date
 
 
 async def async_setup_entry(
@@ -103,7 +103,7 @@ def _to_todo_item(task: dict[str, Any]) -> TodoItem:
     """
     title = (task.get("taskTitle") or {}).get("children") or "Untitled task"
     assignee = (task.get("assignee") or {}).get("assigneeFullName")
-    can_start_after = (task.get("canStartAfter") or {}).get("date")
+    can_start_after = task_date(task.get("canStartAfter"))
     task_id = task.get("id")
 
     description_parts = []
@@ -115,7 +115,7 @@ def _to_todo_item(task: dict[str, Any]) -> TodoItem:
         description_parts.append(f"Guesty task ID: {task_id}")
 
     due = None
-    must_finish_before = (task.get("mustFinishBefore") or {}).get("date")
+    must_finish_before = task_date(task.get("mustFinishBefore"))
     if must_finish_before:
         due = dt_util.parse_datetime(must_finish_before)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 
 import voluptuous as vol
@@ -18,6 +19,7 @@ from homeassistant.helpers.service import async_set_service_schema
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from .action_log import async_record_action
 from .api import GuestyApiClient, GuestyApiError, GuestyAuthError
 from .const import (
     CONF_CLIENT_ID,
@@ -99,7 +101,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     listings_by_id = {listing["_id"]: listing for listing in listings}
 
     device_registry = dr.async_get(hass)
-    device_registry.async_get_or_create(
+    integration_device = device_registry.async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, f"{INTEGRATION_DEVICE_ID_PREFIX}_{entry.entry_id}")},
         name=INTEGRATION_DEVICE_NAME,
@@ -151,6 +153,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "listings": listings_by_id,
         "listing_field_defs": listing_field_defs,
         "reservation_field_defs": reservation_field_defs,
+        "integration_device_id": integration_device.id,
     }
 
     await _async_setup_webhook(hass, entry, client)
@@ -605,7 +608,39 @@ def _async_setup_service(hass: HomeAssistant) -> None:
     if hass.services.has_service(DOMAIN, SERVICE_SET_RESERVATION_CUSTOM_FIELD):
         return
 
-    async def _async_handle_set_custom_field(call: ServiceCall) -> None:
+    def _recorded(
+        handler: Callable[[ServiceCall], Awaitable[dict]], *, is_write: bool = False
+    ) -> Callable[[ServiceCall], Awaitable[dict]]:
+        """Wrap a service handler so its outcome can be traced afterwards.
+
+        Failures are always recorded. Successes only for writes, since a
+        read already hands everything Guesty returned to its caller.
+        """
+
+        async def _async_handle(call: ServiceCall) -> dict:
+            entry_data = next(iter(hass.data.get(DOMAIN, {}).values()), {})
+            device_id = entry_data.get("integration_device_id")
+            try:
+                result = await handler(call)
+            except Exception as err:
+                async_record_action(
+                    hass, device_id, call.service, call.data, call.context, error=err
+                )
+                raise
+            if is_write:
+                async_record_action(
+                    hass,
+                    device_id,
+                    call.service,
+                    call.data,
+                    call.context,
+                    response=result["response"],
+                )
+            return result
+
+        return _async_handle
+
+    async def _async_handle_set_custom_field(call: ServiceCall) -> dict:
         reservation_id = call.data["reservation_id"]
         field = call.data["field"]
         # Guesty rejects the write if value is sent as a number rather than
@@ -621,9 +656,19 @@ def _async_setup_service(hass: HomeAssistant) -> None:
 
         client: GuestyApiClient = entry_data["client"]
         try:
-            await client.async_set_reservation_custom_field(reservation_id, field_id, value)
+            response = await client.async_set_reservation_custom_field(
+                reservation_id, field_id, value
+            )
         except GuestyApiError as err:
             raise HomeAssistantError(f"Failed to update Guesty custom field: {err}") from err
+
+        return {
+            "reservation_id": reservation_id,
+            "field": field,
+            "field_id": field_id,
+            "value": value,
+            "response": response,
+        }
 
     async def _async_handle_get_reservation(call: ServiceCall) -> dict:
         """Fetch a reservation's current, authoritative details on demand.
@@ -701,20 +746,21 @@ def _async_setup_service(hass: HomeAssistant) -> None:
     hass.services.async_register(
         DOMAIN,
         SERVICE_SET_RESERVATION_CUSTOM_FIELD,
-        _async_handle_set_custom_field,
+        _recorded(_async_handle_set_custom_field, is_write=True),
         schema=SET_CUSTOM_FIELD_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
     )
     hass.services.async_register(
         DOMAIN,
         SERVICE_GET_RESERVATION,
-        _async_handle_get_reservation,
+        _recorded(_async_handle_get_reservation),
         schema=GET_RESERVATION_SCHEMA,
         supports_response=SupportsResponse.ONLY,
     )
     hass.services.async_register(
         DOMAIN,
         SERVICE_GET_FUTURE_RESERVATIONS,
-        _async_handle_get_future_reservations,
+        _recorded(_async_handle_get_future_reservations),
         schema=GET_FUTURE_RESERVATIONS_SCHEMA,
         supports_response=SupportsResponse.ONLY,
     )

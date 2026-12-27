@@ -16,7 +16,7 @@ import logging
 import time
 from typing import Any, Awaitable, Callable
 
-from aiohttp import ClientError, ClientResponseError, ClientSession
+from aiohttp import ClientError, ClientSession
 
 from .const import (
     API_BASE_URL,
@@ -68,19 +68,45 @@ def _format_sent_payload(kwargs: dict[str, Any]) -> str:
     """
     for key in ("json", "data", "params"):
         if key in kwargs:
-            return _truncate(str(kwargs[key]))
+            return truncate(str(kwargs[key]))
     return "(none)"
 
 
-def _truncate(text: str) -> str:
+def truncate(text: str) -> str:
     """Cap a string's length for safe inclusion in an error message."""
     if len(text) <= _ERROR_DETAIL_MAX_LENGTH:
         return text
     return text[:_ERROR_DETAIL_MAX_LENGTH] + "...(truncated)"
 
 
+def _parse_json(body: str, status: int, method: str, path: str) -> Any:
+    """Decode a successful response body, or None if Guesty sent no body."""
+    if not body.strip():
+        return None
+    try:
+        return json.loads(body)
+    except ValueError as err:
+        raise GuestyApiError(
+            f"Guesty answered {status} for {method} {path} but the response "
+            f"was not valid JSON: {truncate(body)}",
+            status=status,
+            response=truncate(body),
+        ) from err
+
+
 class GuestyApiError(Exception):
-    """Generic error talking to the Guesty API."""
+    """Generic error talking to the Guesty API.
+
+    `status` and `response` hold the HTTP status and (truncated) body
+    Guesty answered with, or None if the request never got an answer.
+    """
+
+    def __init__(
+        self, message: str, *, status: int | None = None, response: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.response = response
 
 
 class GuestyAuthError(GuestyApiError):
@@ -135,32 +161,34 @@ class GuestyApiClient:
             "client_secret": self._client_secret,
         }
 
-        try:
-            response = await self._session.post(
-                OAUTH_TOKEN_URL,
-                data=data,
-                headers={
-                    "Accept": "application/json",
-                    "Content-Type": "application/x-www-form-urlencoded",
-                },
-            )
-        except ClientError as err:
-            raise GuestyApiError(f"Error connecting to Guesty: {err}") from err
+        status, reason, body = await self._async_send(
+            "POST",
+            OAUTH_TOKEN_URL,
+            data=data,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
 
-        if response.status in (400, 401, 403):
+        # Never include what was sent here - it contains the client secret.
+        if status in (400, 401, 403):
             raise GuestyAuthError(
                 f"Guesty rejected the supplied client_id/client_secret "
-                f"(HTTP {response.status})"
+                f"(HTTP {status}) - response: {truncate(body)}",
+                status=status,
+                response=truncate(body),
             )
 
-        try:
-            response.raise_for_status()
-        except ClientResponseError as err:
+        if status >= 400:
             raise GuestyApiError(
-                f"Unexpected error fetching Guesty token: {err}"
-            ) from err
+                f"Unexpected error fetching Guesty token: {status} {reason} - "
+                f"response: {truncate(body)}",
+                status=status,
+                response=truncate(body),
+            )
 
-        payload: dict[str, Any] = await response.json()
+        payload: dict[str, Any] = _parse_json(body, status, "POST", "/oauth2/token") or {}
 
         access_token = payload.get("access_token")
         if not access_token:
@@ -196,39 +224,63 @@ class GuestyApiClient:
 
         url = f"{API_BASE_URL}{path}"
 
-        try:
-            response = await self._session.request(method, url, headers=headers, **kwargs)
-        except ClientError as err:
-            raise GuestyApiError(f"Error connecting to Guesty: {err}") from err
+        status, reason, body = await self._async_send(
+            method, url, headers=headers, **kwargs
+        )
 
-        if response.status in TOKEN_EXPIRED_STATUSES:
+        if status in TOKEN_EXPIRED_STATUSES:
             # Token may have expired or been invalidated server-side; retry
             # once with a freshly fetched token before giving up. Only once,
             # since Guesty limits token requests to 5/day per client_id.
-            await self._async_fetch_token()
-            headers["Authorization"] = f"Bearer {self._access_token}"
             try:
-                response = await self._session.request(
-                    method, url, headers=headers, **kwargs
-                )
-            except ClientError as err:
-                raise GuestyApiError(f"Error connecting to Guesty: {err}") from err
+                await self._async_fetch_token()
+            except GuestyApiError as err:
+                # Report the original rejection too - otherwise a request
+                # Guesty refused for its own reasons looks like a login
+                # problem once the daily token limit is reached.
+                raise type(err)(
+                    f"Guesty API error: {status} {reason} for {method} {path} - "
+                    f"sent: {_format_sent_payload(kwargs)} - "
+                    f"response: {truncate(body)} - "
+                    f"and requesting a new token failed: {err}",
+                    status=status,
+                    response=truncate(body),
+                ) from err
+            headers["Authorization"] = f"Bearer {self._access_token}"
+            status, reason, body = await self._async_send(
+                method, url, headers=headers, **kwargs
+            )
 
-        if response.status >= 400:
+        if status >= 400:
             # Include both what we sent and Guesty's own response body -
             # the bare HTTP status alone (e.g. "400, message='Bad Request'")
             # doesn't say WHY, and Guesty's body usually does.
-            body = await response.text()
             raise GuestyApiError(
-                f"Guesty API error: {response.status} {response.reason} for "
+                f"Guesty API error: {status} {reason} for "
                 f"{method} {path} - sent: {_format_sent_payload(kwargs)} - "
-                f"response: {_truncate(body)}"
+                f"response: {truncate(body)}",
+                status=status,
+                response=truncate(body),
             )
 
-        if response.status == 204:
-            return None
+        return _parse_json(body, status, method, path)
 
-        return await response.json()
+    async def _async_send(
+        self, method: str, url: str, **kwargs: Any
+    ) -> tuple[int, str | None, str]:
+        """Send one request and return its (status, reason, body).
+
+        Connection problems and timeouts both become GuestyApiError. A
+        timeout has no message of its own, so its type is named instead.
+        """
+        try:
+            response = await self._session.request(method, url, **kwargs)
+            body = await response.text(errors="replace")
+        except (ClientError, TimeoutError) as err:
+            raise GuestyApiError(
+                f"Error connecting to Guesty: {str(err) or type(err).__name__}"
+            ) from err
+        return response.status, response.reason, body
 
     async def async_get_listings(self, *, active_only: bool = True) -> list[dict[str, Any]]:
         """Fetch all listings (properties), paginating as needed."""
@@ -332,9 +384,12 @@ class GuestyApiClient:
 
         return tasks
 
-    async def async_complete_task(self, task_id: str) -> None:
-        """Mark a task as completed. The only supported task write."""
-        await self.async_request(
+    async def async_complete_task(self, task_id: str) -> Any:
+        """Mark a task as completed. The only supported task write.
+
+        Returns Guesty's response body.
+        """
+        return await self.async_request(
             "PUT", f"/tasks-open-api/{task_id}", json={"status": "completed"}
         )
 
@@ -448,12 +503,13 @@ class GuestyApiClient:
 
     async def async_set_reservation_custom_field(
         self, reservation_id: str, field_id: str, value: Any
-    ) -> None:
+    ) -> Any:
         """Write a single custom field value on a reservation.
 
         Uses the v3 path (matching the GET custom-fields endpoint), not v1.
+        Returns Guesty's response body.
         """
-        await self.async_request(
+        return await self.async_request(
             "PUT",
             f"/reservations-v3/{reservation_id}/custom-fields",
             json={"customFields": [{"fieldId": field_id, "value": value}]},

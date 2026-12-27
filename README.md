@@ -19,6 +19,7 @@ A Home Assistant custom integration for [Guesty](https://www.guesty.com/), a pro
 - An account-wide "Guesty Integration" device with portfolio-level sensors: check-ins today, check-outs today, same-day turnarounds, and task totals across every property
 - A `guesty_reservation_new` event, plus native Home Assistant **device triggers** ("New reservation") selectable directly in the Automation UI - either scoped to one property or account-wide
 - Services to fetch a reservation's current data on demand, list a property's future reservations, and write values back to Guesty custom fields
+- Guesty's own response to every write, and the reason for every failed action, kept in Home Assistant's **Activity** so failures can be traced afterwards
 - Configurable polling interval (default 15 minutes)
 
 ## Requirements
@@ -99,6 +100,38 @@ reservation_custom_fields, listing_custom_fields
 | `guesty.set_reservation_custom_field` | Write a value to a custom field on a Guesty reservation |
 | `guesty.get_reservation` | Fetch a reservation's current, authoritative data on demand |
 | `guesty.get_future_reservations` | List a property's future confirmed reservations (e.g. for bulk-reprocessing after a lock or field change) |
+
+`guesty.set_reservation_custom_field` can also return Guesty's response to the calling automation or script, via `response_variable`.
+
+## Tracing failed actions
+
+Every write to Guesty (setting a custom field, checking off a task) and every failed Guesty action is recorded with what Guesty answered. To see it, open **Activity** in the sidebar, or the **Guesty Integration** device page. Entries look like this, and show which automation ran the action:
+
+> **Guesty** Set reservation custom field failed for reservation 6a4611f64d5eacad15bd06e0 (Reservation Access Code) - Guesty answered 400: {"message": "..."}
+
+Entries are kept for as long as your recorder keeps history (10 days by default). They include the values that were sent, so any access codes written to Guesty are stored there too.
+
+The same details are fired as a `guesty_action_result` event, for automations that should react to a failure:
+
+```
+action, success, error, status_code, response, device_id,
+plus what the action was given (e.g. reservation_id, field, value)
+```
+
+`status_code` is only set when a failed action got an answer from Guesty; if Guesty could not be reached, `error` says why. For example, to be notified of any failure:
+
+```yaml
+triggers:
+  - trigger: event
+    event_type: guesty_action_result
+    event_data:
+      success: false
+actions:
+  - action: persistent_notification.create
+    data:
+      title: "Guesty: {{ trigger.event.data.action }} failed"
+      message: "{{ trigger.event.data.error }}"
+```
 
 ## License
 

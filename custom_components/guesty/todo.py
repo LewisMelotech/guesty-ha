@@ -17,8 +17,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
+from .action_log import async_record_action
 from .api import GuestyApiClient, GuestyApiError
-from .const import DOMAIN
+from .const import ACTION_COMPLETE_TASK, DOMAIN
 from .coordinator import GuestyTasksCoordinator, task_date
 
 
@@ -34,7 +35,9 @@ async def async_setup_entry(
     listings: dict[str, dict[str, Any]] = entry_data["listings"]
 
     async_add_entities(
-        GuestyTaskList(coordinator, client, listing_id, listing)
+        GuestyTaskList(
+            coordinator, client, entry_data["integration_device_id"], listing_id, listing
+        )
         for listing_id, listing in listings.items()
     )
 
@@ -58,11 +61,13 @@ class GuestyTaskList(CoordinatorEntity[GuestyTasksCoordinator], TodoListEntity):
         self,
         coordinator: GuestyTasksCoordinator,
         client: GuestyApiClient,
+        integration_device_id: str,
         listing_id: str,
         listing: dict[str, Any],
     ) -> None:
         super().__init__(coordinator)
         self._client = client
+        self._integration_device_id = integration_device_id
         self._listing_id = listing_id
         self._attr_unique_id = f"{listing_id}_task_list"
         self._attr_device_info = DeviceInfo(
@@ -86,11 +91,28 @@ class GuestyTaskList(CoordinatorEntity[GuestyTasksCoordinator], TodoListEntity):
         if item.status != TodoItemStatus.COMPLETED:
             return
 
+        details = {"task_id": item.uid}
         try:
-            await self._client.async_complete_task(item.uid)
+            response = await self._client.async_complete_task(item.uid)
         except GuestyApiError as err:
+            async_record_action(
+                self.hass,
+                self._integration_device_id,
+                ACTION_COMPLETE_TASK,
+                details,
+                self._context,
+                error=err,
+            )
             raise HomeAssistantError(f"Failed to complete Guesty task: {err}") from err
 
+        async_record_action(
+            self.hass,
+            self._integration_device_id,
+            ACTION_COMPLETE_TASK,
+            details,
+            self._context,
+            response=response,
+        )
         await self.coordinator.async_request_refresh()
 
 

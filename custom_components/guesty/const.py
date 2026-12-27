@@ -59,6 +59,10 @@ RESERVATION_LOOKBACK_DAYS = 45
 # (event_type: guesty_reservation_new).
 EVENT_RESERVATION_NEW = f"{DOMAIN}_reservation_new"
 
+# Fired after every write to Guesty and after any action that fails, with
+# Guesty's own response - see action_log.py.
+EVENT_ACTION_RESULT = f"{DOMAIN}_action_result"
+
 WEBHOOK_SECRET_PATH = "/webhooks-v2/secret"
 WEBHOOKS_PATH = "/webhooks"
 
@@ -79,6 +83,10 @@ CONF_UPDATE_INTERVAL_MINUTES = "update_interval_minutes"
 SERVICE_SET_RESERVATION_CUSTOM_FIELD = "set_reservation_custom_field"
 SERVICE_GET_RESERVATION = "get_reservation"
 SERVICE_GET_FUTURE_RESERVATIONS = "get_future_reservations"
+
+# Not a service of this integration - the name a to-do list check-off is
+# recorded under in EVENT_ACTION_RESULT.
+ACTION_COMPLETE_TASK = "complete_task"
 
 TASKS_PATH = "/tasks-open-api/tasks"
 
